@@ -66,9 +66,29 @@
                 "null",
                 "string"
             ]
+        },
+        "icl_ip": {
+            "default": "127.0.0.1",
+            "doc": "IP address of the Horiba ICL (Instrument Control Library) server",
+            "type": "string"
+        },
+        "icl_port": {
+            "default": "25010",
+            "doc": "Port of the Horiba ICL server",
+            "type": "string"
+        },
+        "device_index": {
+            "default": 0,
+            "doc": "Index of the CCD device to use if multiple devices are connected",
+            "type": "int"
+        },
+        "exposure_time": {
+            "default": 100,
+            "doc": "Initial exposure time in milliseconds",
+            "type": "int"
         }
     },
-    "doc": "",
+    "doc": "yaq daemon for Horiba Synapse Plus CCD camera control",
     "installation": {
         "PyPI": "https://pypi.org/project/yaqd-synapse-plus"
     },
@@ -196,11 +216,32 @@
             "origin": "has-measure-trigger",
             "request": [],
             "response": "null"
+        },
+        "set_exposure_time": {
+            "doc": "Set the exposure time for acquisitions",
+            "request": [
+                {
+                    "name": "time_ms",
+                    "type": "int"
+                }
+            ],
+            "response": "null"
+        },
+        "get_exposure_time": {
+            "doc": "Get the current exposure time",
+            "request": [],
+            "response": "int"
         }
     },
     "protocol": "synapse-plus",
     "requires": [],
-    "state": {},
+    "state": {
+        "exposure_time": {
+            "default": 100,
+            "doc": "Current exposure time in milliseconds",
+            "type": "int"
+        }
+    },
     "traits": [
         "has-measure-trigger",
         "is-daemon",
