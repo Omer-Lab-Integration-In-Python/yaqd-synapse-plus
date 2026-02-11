@@ -116,64 +116,82 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
         await self._ccd.set_timer_resolution(TimerResolution.MILLISECONDS)
         await self._ccd.set_exposure_time(exposure_time)
         
-        if await self._ccd.get_acquisition_ready():
-            self.logger.info('Starting acquisition...')
-            await self._ccd.acquisition_start(open_shutter=True)
-            raw_data = []
-            while True:
-                try:
-                    await asyncio.sleep((exposure_time/1000)*2)
-                    raw_data = await self._ccd.get_acquisition_data()
-                    break
-                except Exception as e:
-                    self.logger.error(f"Error: {e}")
-                    self.logger.info("Data not ready yet...")
-            
-            self.logger.info(f'Acquired data: {raw_data}')
-            
-            # Extract the spectrum data from the returned dictionary
-            spectrum = []
-            if isinstance(raw_data, dict):
-                # Check for common data keys
-                if "data" in raw_data:
-                    data_array = raw_data["data"]
-                elif "acquisition" in raw_data:
-                    data_array = raw_data["acquisition"].get("data", [])
-                else:
-                    # Try to get the first value that looks like data
-                    for key, value in raw_data.items():
-                        if isinstance(value, (list, np.ndarray)):
-                            data_array = value
-                            break
-                    else:
-                        data_array = []
+        # Wait for CCD to be ready
+        max_wait = 10  # seconds
+        wait_count = 0
+        while not await self._ccd.get_acquisition_ready():
+            await asyncio.sleep(0.1)
+            wait_count += 1
+            if wait_count > max_wait * 10:
+                raise TimeoutError("CCD did not become ready for acquisition")
+        
+        self.logger.info('Starting acquisition...')
+        await self._ccd.acquisition_start(open_shutter=True)
+        raw_data = []
+        while True:
+            try:
+                await asyncio.sleep((exposure_time/1000)*2)
+                raw_data = await self._ccd.get_acquisition_data()
+                break
+            except Exception as e:
+                self.logger.error(f"Error: {e}")
+                self.logger.info("Data not ready yet...")
+        
+        self.logger.info(f'Acquired data: {raw_data}')
+        
+        # Extract the spectrum data from the returned dictionary
+        spectrum = []
+        x_data = []
+        
+        if isinstance(raw_data, dict) and "acquisition" in raw_data:
+            try:
+                # Handle the Horiba SDK structure for image data
+                x_data = raw_data['acquisition'][0]['roi'][0]['xData'][0]
+                y_data = raw_data['acquisition'][0]['roi'][0]['yData']
                 
-                # Convert to numpy array if not already
+                # Convert y_data to 1D spectrum if it's 2D
+                if isinstance(y_data, list) and len(y_data) > 0:
+                    if isinstance(y_data[0], list):
+                        # 2D data - sum along vertical axis to get 1D spectrum
+                        y_array = np.array(y_data)
+                        spectrum = np.sum(y_array, axis=0).tolist()
+                        self.logger.info(f"Converted 2D image to 1D spectrum, shape: {y_array.shape} -> {len(spectrum)}")
+                    else:
+                        # Already 1D
+                        spectrum = y_data
+                        self.logger.info(f"1D spectrum, length: {len(spectrum)}")
+                else:
+                    spectrum = y_data if isinstance(y_data, list) else []
+                
+                self.logger.info(f"X-axis data points: {len(x_data)}, Spectrum points: {len(spectrum)}")
+                
+            except (KeyError, IndexError, TypeError) as e:
+                self.logger.error(f"Error extracting data from acquisition structure: {e}")
+                # Fallback to simple extraction
+                spectrum = []
+        
+        # Fallback for other data structures
+        if not spectrum and isinstance(raw_data, dict):
+            if "data" in raw_data:
+                data_array = raw_data["data"]
                 if isinstance(data_array, list):
                     data_array = np.array(data_array)
-                
-                # Handle 2D data (image) - sum along vertical axis to get 1D spectrum
                 if isinstance(data_array, np.ndarray) and data_array.ndim == 2:
                     spectrum = np.sum(data_array, axis=0).tolist()
-                    self.logger.info(f"Converted 2D image to 1D spectrum, shape: {data_array.shape} -> {len(spectrum)}")
-                elif isinstance(data_array, np.ndarray) and data_array.ndim == 1:
+                elif isinstance(data_array, np.ndarray):
                     spectrum = data_array.tolist()
-                    self.logger.info(f"1D spectrum, length: {len(spectrum)}")
                 else:
                     spectrum = list(data_array) if hasattr(data_array, '__iter__') else []
-                    self.logger.warning(f"Unexpected data format: {type(data_array)}")
+        elif not spectrum and isinstance(raw_data, np.ndarray):
+            if raw_data.ndim == 2:
+                spectrum = np.sum(raw_data, axis=0).tolist()
             else:
-                # If raw_data is directly an array
-                if isinstance(raw_data, np.ndarray):
-                    if raw_data.ndim == 2:
-                        spectrum = np.sum(raw_data, axis=0).tolist()
-                    else:
-                        spectrum = raw_data.tolist()
-                else:
-                    spectrum = list(raw_data) if raw_data else []
-            
-            # Update measured values
-            self._measured["spectrum"] = spectrum
+                spectrum = raw_data.tolist()
+        elif not spectrum and isinstance(raw_data, list):
+            spectrum = raw_data
+        
+        # Update measured values
+        self._measured["spectrum"] = spectrum
         
         return self._measured
 
