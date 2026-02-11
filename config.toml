@@ -1,0 +1,7 @@
+[synapse-plus.camera]
+port = 39000
+# Uncomment and set if ICL server is on a different machine
+# icl_ip = "127.0.0.1"
+# icl_port = "25010"
+# device_index = 0
+# exposure_time = 100

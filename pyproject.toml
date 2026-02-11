@@ -11,7 +11,7 @@ description = "yaq daemon for synapse plus from horiba"
 readme = "README.md"
 requires-python = ">=3.7"
 dependencies = [
-  "yaqd-core>=2020.06.3","horiba-sdk==1.0.0"
+  "yaqd-core>=2020.06.3","horiba-sdk==1.0.0","numpy"
 ]
 dynamic = ["version"]
 license="LGPL-3.0-only"
@@ -34,7 +34,7 @@ Source = "https://github.com/yaq-project/yaqd-synapse-plus"
 Issues = "https://github.com/yaq-project/yaqd-synapse-plus/issues"
 
 [project.optional-dependencies]
-dev = ["black", "pre-commit"]
+dev = ["black", "pre-commit", "debugpy"]
 
 [project.scripts]
 yaqd-synapse-plus = "yaqd_synapse_plus._synapse_plus:SynapsePlus.main"

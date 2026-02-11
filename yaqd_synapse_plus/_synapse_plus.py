@@ -2,10 +2,14 @@ __all__ = ["SynapsePlus"]
 
 import asyncio
 from typing import Dict, Any, List
+import numpy as np
 
 from yaqd_core import IsDaemon, HasMeasureTrigger, IsSensor
 from horiba_sdk.devices.device_manager import DeviceManager
 from horiba_sdk.devices.single_devices.ccd import ChargeCoupledDevice
+from horiba_sdk.core.acquisition_format import AcquisitionFormat
+from horiba_sdk.core.x_axis_conversion_type import XAxisConversionType
+from horiba_sdk.core.timer_resolution import TimerResolution
 
 
 class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
@@ -91,27 +95,85 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
         if not self._initialized:
             await self._initialize_device()
         
-        # Start acquisition
-        await self._ccd.acquisition_start(open_shutter=True)
+        # Get CCD configuration
+        ccd_config = await self._ccd.get_configuration()
+        chip_x = int(ccd_config['chipWidth'])
+        chip_y = int(ccd_config['chipHeight'])
         
-        # Wait for acquisition to complete
-        while not await self._ccd.get_acquisition_ready():
-            await asyncio.sleep(0.01)
+        # Core config functions
+        await self._ccd.set_acquisition_format(1, AcquisitionFormat.SPECTRA_IMAGE)
+        await self._ccd.set_region_of_interest(
+            1, 0, 0, chip_x, chip_y, 1, 1
+        )  # Set default ROI, if you want a custom ROI, pass the parameters
         
-        # Get the data
-        data = await self._ccd.get_acquisition_data()
+        # Will acquire in pixel domain
+        await self._ccd.set_x_axis_conversion_type(XAxisConversionType.NONE)
         
-        # Extract the spectrum data from the returned dictionary
-        # The exact structure depends on the horiba_sdk implementation
-        # Typically it returns something like {"data": [...], "x_axis": [...]}
-        if "data" in data:
-            spectrum = data["data"]
-        else:
-            # If the structure is different, adjust accordingly
-            spectrum = list(data.values())[0] if data else []
+        await self._ccd.set_acquisition_count(1)
         
-        # Update measured values
-        self._measured["spectrum"] = spectrum
+        # Set timer resolution and exposure time
+        exposure_time = self._state["exposure_time"]  # in ms
+        await self._ccd.set_timer_resolution(TimerResolution.MILLISECONDS)
+        await self._ccd.set_exposure_time(exposure_time)
+        
+        if await self._ccd.get_acquisition_ready():
+            self.logger.info('Starting acquisition...')
+            await self._ccd.acquisition_start(open_shutter=True)
+            raw_data = []
+            while True:
+                try:
+                    await asyncio.sleep((exposure_time/1000)*2)
+                    raw_data = await self._ccd.get_acquisition_data()
+                    break
+                except Exception as e:
+                    self.logger.error(f"Error: {e}")
+                    self.logger.info("Data not ready yet...")
+            
+            self.logger.info(f'Acquired data: {raw_data}')
+            
+            # Extract the spectrum data from the returned dictionary
+            spectrum = []
+            if isinstance(raw_data, dict):
+                # Check for common data keys
+                if "data" in raw_data:
+                    data_array = raw_data["data"]
+                elif "acquisition" in raw_data:
+                    data_array = raw_data["acquisition"].get("data", [])
+                else:
+                    # Try to get the first value that looks like data
+                    for key, value in raw_data.items():
+                        if isinstance(value, (list, np.ndarray)):
+                            data_array = value
+                            break
+                    else:
+                        data_array = []
+                
+                # Convert to numpy array if not already
+                if isinstance(data_array, list):
+                    data_array = np.array(data_array)
+                
+                # Handle 2D data (image) - sum along vertical axis to get 1D spectrum
+                if isinstance(data_array, np.ndarray) and data_array.ndim == 2:
+                    spectrum = np.sum(data_array, axis=0).tolist()
+                    self.logger.info(f"Converted 2D image to 1D spectrum, shape: {data_array.shape} -> {len(spectrum)}")
+                elif isinstance(data_array, np.ndarray) and data_array.ndim == 1:
+                    spectrum = data_array.tolist()
+                    self.logger.info(f"1D spectrum, length: {len(spectrum)}")
+                else:
+                    spectrum = list(data_array) if hasattr(data_array, '__iter__') else []
+                    self.logger.warning(f"Unexpected data format: {type(data_array)}")
+            else:
+                # If raw_data is directly an array
+                if isinstance(raw_data, np.ndarray):
+                    if raw_data.ndim == 2:
+                        spectrum = np.sum(raw_data, axis=0).tolist()
+                    else:
+                        spectrum = raw_data.tolist()
+                else:
+                    spectrum = list(raw_data) if raw_data else []
+            
+            # Update measured values
+            self._measured["spectrum"] = spectrum
         
         return self._measured
 
