@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "yaqd-synapse-plus"
+authors = [
+  {name = "Lior Segev", email = "lior.segev@weizmann.ac.il"},
+]
+description = "yaq daemon for synapse plus from horiba"
+readme = "README.md"
+requires-python = ">=3.7"
+dependencies = [
+  "yaqd-core>=2020.06.3","horiba-sdk==1.0.0"
+]
+dynamic = ["version"]
+license="LGPL-3.0-only"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)",
+    "Natural Language :: English",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+"Home Page" = "https://yaq.fyi"
+Source = "https://github.com/yaq-project/yaqd-synapse-plus"
+Issues = "https://github.com/yaq-project/yaqd-synapse-plus/issues"
+
+[project.optional-dependencies]
+dev = ["black", "pre-commit"]
+
+[project.scripts]
+yaqd-synapse-plus = "yaqd_synapse_plus._synapse_plus:SynapsePlus.main"
+
+
+[tool.black]
+line-length = 99
+target-version = ['py37', 'py38', 'py39', 'py310', 'py311']
+include = '\.pyi?$'
+exclude = '''
+/(
+    \.eggs
+  | \.git
+  | \.hg
+  | \.mypy_cache
+  | \.tox
+  | \.venv
+  | _build
+  | build
+  | dist
+)/
+'''
+
+[tool.hatch.version]
+path = "yaqd_synapse_plus/__version__.py"

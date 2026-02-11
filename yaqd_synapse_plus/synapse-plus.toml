@@ -1,0 +1,17 @@
+protocol = "synapse-plus"
+doc = ""
+traits = ["has-measure-trigger","is-sensor","is-daemon"]
+
+[links]
+source = "https://github.com/yaq-project/yaqd-synapse-plus"
+bugtracker = "https://github.com/yaq-project/yaqd-synapse-plus/-/issues"
+
+[installation]
+PyPI = "https://pypi.org/project/yaqd-synapse-plus"
+
+[config]
+
+[state]
+
+[messages]
+
