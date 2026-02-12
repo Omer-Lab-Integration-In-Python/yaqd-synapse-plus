@@ -31,12 +31,27 @@ type = "int"
 default = 100
 doc = "Initial exposure time in milliseconds"
 
+[config.y_binning]
+type = "int"
+default = 1
+doc = "Vertical binning factor (1=no binning, 2=2x2, 4=4x4, etc). Higher values = faster readout but lower resolution"
+
+[config.roi_height]
+type = "int"
+default = 0
+doc = "ROI height in pixels (0 = use full chip height). Smaller ROI = faster readout"
+
 [state]
 
 [state.exposure_time]
 type = "int"
 default = 100
 doc = "Current exposure time in milliseconds"
+
+[state.last_error]
+type = ["null", "string"]
+default = "__null__"
+doc = "Last error message from a failed measurement, or null if no error"
 
 [messages]
 
@@ -47,4 +62,22 @@ request = [{"name": "time_ms", "type": "int"}]
 [messages.get_exposure_time]
 doc = "Get the current exposure time"
 response = "int"
+
+[messages.is_camera_open]
+doc = "Check if the camera is currently open and operational"
+response = "boolean"
+
+[messages.verify_camera_responsive]
+doc = "Verify that the camera is actually responsive by attempting communication"
+response = "boolean"
+
+[messages.get_last_error]
+doc = "Get the last error message from a failed measurement, or null if no error"
+response = ["null", "string"]
+
+[messages.clear_last_error]
+doc = "Clear the last error message"
+
+[messages.get_detected_cameras]
+doc = "Get information about all detected CCD cameras"
 

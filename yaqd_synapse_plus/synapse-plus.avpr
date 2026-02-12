@@ -231,6 +231,45 @@
             "doc": "Get the current exposure time",
             "request": [],
             "response": "int"
+        },
+        "is_camera_open": {
+            "doc": "Check if the camera is currently open and operational",
+            "request": [],
+            "response": "boolean"
+        },
+        "verify_camera_responsive": {
+            "doc": "Verify that the camera is actually responsive by attempting communication",
+            "request": [],
+            "response": "boolean"
+        },
+        "get_last_error": {
+            "doc": "Get the last error message from a failed measurement, or null if no error",
+            "request": [],
+            "response": [
+                "null",
+                "string"
+            ]
+        },
+        "clear_last_error": {
+            "doc": "Clear the last error message",
+            "request": [],
+            "response": "null"
+        },
+        "get_detected_cameras": {
+            "doc": "Get information about all detected CCD cameras",
+            "request": [],
+            "response": {
+                "type": "array",
+                "items": {
+                    "type": "map",
+                    "values": [
+                        "null",
+                        "int",
+                        "string",
+                        "boolean"
+                    ]
+                }
+            }
         }
     },
     "protocol": "synapse-plus",
@@ -240,6 +279,14 @@
             "default": 100,
             "doc": "Current exposure time in milliseconds",
             "type": "int"
+        },
+        "last_error": {
+            "default": null,
+            "doc": "Last error message from a failed measurement, or null if no error",
+            "type": [
+                "null",
+                "string"
+            ]
         }
     },
     "traits": [

@@ -33,6 +33,9 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
         self._channel_names = ["spectrum"]
         self._channel_shapes = {"spectrum": []}  # Will be updated when we get actual data
         
+        # Initialize error state
+        self._state["last_error"] = None
+        
     async def _initialize_device(self):
         """Async initialization of the CCD device."""
         if self._initialized:
@@ -92,20 +95,78 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
     async def _measure(self):
         """Perform a single measurement acquisition."""
         try:
+            # Clear any previous error
+            self._state["last_error"] = None
+            
             # Ensure device is initialized
             if not self._initialized:
                 await self._initialize_device()
+            
+            # Check if camera is actually responsive before attempting measurement
+            if not await self.verify_camera_responsive():
+                raise RuntimeError("Cannot measure: camera is not responding (may be powered off or disconnected)")
             
             # Get CCD configuration
             ccd_config = await self._ccd.get_configuration()
             chip_x = int(ccd_config['chipWidth'])
             chip_y = int(ccd_config['chipHeight'])
             
+            # Log available speeds and gains for optimization
+            self.logger.info(f"CCD config keys: {list(ccd_config.keys())}")
+            if 'speeds' in ccd_config:
+                self.logger.info(f"Available speeds: {ccd_config['speeds']}")
+            if 'gains' in ccd_config:
+                self.logger.info(f"Available gains: {ccd_config['gains']}")
+            
+            # Set fastest readout speed to minimize readout time
+            # Higher speed token typically means faster readout (but may have more noise)
+            try:
+                await self._ccd.set_speed(2)
+                current_speed = await self._ccd.get_speed_token()
+                self.logger.info(f"Current speed token: {current_speed}")
+                
+                
+                # Try to set to fastest speed (typically highest token number)
+                if 'speeds' in ccd_config and ccd_config['speeds']:
+                    # Get the highest speed token available
+                    max_speed = max(ccd_config['speeds'].keys()) if isinstance(ccd_config['speeds'], dict) else max(ccd_config['speeds'])
+                    await self._ccd.set_speed(max_speed)
+                    self.logger.info(f"Set speed to maximum: {max_speed}")
+            except Exception as e:
+                self.logger.warning(f"Could not set speed: {e}")
+            
+            # Set gain for faster readout if available
+            try:
+                current_gain = await self._ccd.get_gain_token()
+                self.logger.info(f"Current gain token: {current_gain}")
+                
+                # Higher gain can allow faster readout
+                if 'gains' in ccd_config and ccd_config['gains']:
+                    max_gain = max(ccd_config['gains'].keys()) if isinstance(ccd_config['gains'], dict) else max(ccd_config['gains'])
+                    await self._ccd.set_gain(max_gain)
+                    self.logger.info(f"Set gain to maximum: {max_gain}")
+            except Exception as e:
+                self.logger.warning(f"Could not set gain: {e}")
+            
             # Core config functions
             await self._ccd.set_acquisition_format(1, AcquisitionFormat.SPECTRA_IMAGE)
+            
+            # Set region of interest with configurable binning
+            # Higher y_binning reduces readout time significantly
+            y_binning = self._config.get("y_binning", 1)
+            roi_height = self._config.get("roi_height", 0)
+            #y_binning = 256
+            # Use configured ROI height or full chip
+            actual_height = roi_height if roi_height > 0 else chip_y
+            
             await self._ccd.set_region_of_interest(
-                1, 0, 0, chip_x, chip_y, 1, 1
-            )  # Set default ROI, if you want a custom ROI, pass the parameters
+                1, 0, 0, chip_x, actual_height, 1, y_binning
+            )
+            self.logger.info(f"ROI set to: x={chip_x}, y={actual_height}, x_bin=1, y_bin={y_binning}")
+            if y_binning > 1:
+                self.logger.info(f"Using {y_binning}x vertical binning for faster readout")
+            if roi_height > 0 and roi_height < chip_y:
+                self.logger.info(f"Using reduced ROI height ({roi_height} vs {chip_y}) for faster readout")
             
             # Will acquire in pixel domain
             await self._ccd.set_x_axis_conversion_type(XAxisConversionType.NONE)
@@ -131,14 +192,15 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
             raw_data = []
             while True:
                 try:
-                    await asyncio.sleep((exposure_time/1000)*2)
+                    await asyncio.sleep(0.1)
                     raw_data = await self._ccd.get_acquisition_data()
                     break
                 except Exception as e:
-                    self.logger.error(f"Error: {e}")
-                    self.logger.info("Data not ready yet...")
+                    pass
+                    #self.logger.error(f"Error: {e}")
+                    #self.logger.info("Data not ready yet...")
             
-            self.logger.info(f'Acquired data: {raw_data}')
+            #self.logger.info(f'Acquired data: {raw_data}')
             
             # Extract the spectrum data from the returned dictionary
             spectrum = []
@@ -254,17 +316,12 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
             
         except Exception as e:
             self.logger.error(f"Exception in _measure(): {e}", exc_info=True)
+            # Store error in state so clients can check it
+            self._state["last_error"] = str(e)
             # Clear busy flag even on error
             self._busy = False
-            # Return empty measurement with proper channel shape and ndarray format
-            self._measured["spectrum"] = {
-                "shape": [0],
-                "typestr": np.dtype(np.float64).str,
-                "data": b'',
-                "version": 1
-            }
-            self._channel_shapes["spectrum"] = []
-            return self._measured
+            # Re-raise the exception so the client gets an error response
+            raise
 
     async def _set_exposure_time_async(self, time_ms: int):
         """Async implementation of setting exposure time."""
@@ -284,3 +341,54 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
     def get_exposure_time(self) -> int:
         """Get the current exposure time."""
         return self._state["exposure_time"]
+
+    def is_camera_open(self) -> bool:
+        """Check if the camera is currently open and operational."""
+        return self._ccd is not None and self._ccd.is_open
+    
+    async def verify_camera_responsive(self) -> bool:
+        """Verify that the camera is actually responsive by attempting communication."""
+        if self._ccd is None or not self._ccd.is_open:
+            return False
+        
+        try:
+            # Try to get camera configuration to verify it's actually responsive
+            await asyncio.wait_for(self._ccd.get_configuration(), timeout=2.0)
+            return True
+        except (asyncio.TimeoutError, Exception) as e:
+            self.logger.warning(f"Camera not responsive: {e}")
+            return False
+    
+    def get_last_error(self) -> str:
+        """Get the last error message from a failed measurement, or None if no error."""
+        return self._state.get("last_error")
+    
+    def clear_last_error(self):
+        """Clear the last error message."""
+        self._state["last_error"] = None
+    
+    def get_detected_cameras(self) -> List[Dict[str, Any]]:
+        """Get information about all detected CCD cameras.
+        Note: This returns cameras detected at initialization. 
+        To detect newly connected cameras, restart the daemon."""
+        if self._device_manager is None:
+            return []
+        
+        try:
+            # Get currently known CCD devices (discovered during init)
+            # Don't re-discover to avoid interfering with the event loop
+            ccds = self._device_manager.charge_coupled_devices
+            
+            camera_info = []
+            for idx, ccd in enumerate(ccds):
+                info = {
+                    "index": idx,
+                    "is_open": bool(ccd.is_open) if hasattr(ccd, 'is_open') else False,
+                    "count": len(ccds)
+                }
+                camera_info.append(info)
+            
+            return camera_info
+        except Exception as e:
+            self.logger.error(f"Error getting detected cameras: {e}", exc_info=True)
+            return []
