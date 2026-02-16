@@ -183,142 +183,8 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
             await self._ccd.close()
             self.logger.info("Closed CCD device")
         if self._device_manager is not None:
-            await self._device_manager.stop()
+            #await self._device_manager.stop()
             self.logger.info("Stopped device manager")
-
-    async def update_state(self):
-        """Continually monitor and update the current daemon state.
-
-        This background task runs continuously during daemon lifetime and:
-        - Triggers device initialization on first run
-        - Polls camera responsiveness every 1 second
-        - Re-discovers devices every 5 seconds to detect hot-plugged cameras
-        - Maintains daemon state at 10 Hz update rate
-
-        The method runs in an infinite loop and is managed by the yaq framework.
-        """
-        # Initialize device on first run
-        try:
-            await self._initialize_device()
-            self.logger.info(f"Initial device initialization succeeded, initialized={self._initialized}")
-        except Exception as e:
-            self.logger.warning(f"Initial device initialization failed: {e}. Will retry during rediscovery.")
-
-        # Delay first health check to allow camera to fully stabilize
-        last_health_check = asyncio.get_event_loop().time() - 0.5  # Check in 0.5 seconds
-        last_rediscovery = 0
-        health_check_interval = 1.0  # Check existing camera every 1 second
-        rediscovery_interval = 5.0   # Rediscover devices every 5 seconds
-        
-        while True:
-            current_time = asyncio.get_event_loop().time()
-            
-            # HEALTH CHECK: Verify existing camera is still responsive
-            if current_time - last_health_check >= health_check_interval:
-                if self._initialized and self._ccd is not None:
-                    self.logger.debug(f"Health check: initialized={self._initialized}, ccd={self._ccd is not None}, is_open={self._ccd.is_open if self._ccd else None}")
-                    is_connected = await self.verify_camera_responsive()
-                    self.logger.debug(f"Health check result: is_connected={is_connected}")
-                    
-                    # Detect status change
-                    previous_status = self._state.get("camera_connected")
-                    if previous_status != is_connected:
-                        if is_connected:
-                            self.logger.info("Camera reconnected/responsive")
-                            self._state["connection_error_count"] = 0
-                        else:
-                            self.logger.warning("Camera disconnected/unresponsive")
-                    
-                    self._state["camera_connected"] = is_connected
-                    self._state["last_connection_check"] = current_time
-                    
-                    if not is_connected:
-                        self._state["connection_error_count"] = self._state.get("connection_error_count", 0) + 1
-                    else:
-                        self._state["connection_error_count"] = 0
-                else:
-                    # Device not initialized yet
-                    self.logger.debug(f"Health check skipped: initialized={self._initialized}, ccd={self._ccd is not None}")
-                    self._state["camera_connected"] = False
-                    self._state["last_connection_check"] = current_time
-                    self._state["connection_error_count"] = self._state.get("connection_error_count", 0) + 1
-                
-                last_health_check = current_time
-            
-            # DEVICE REDISCOVERY: Check for new/reconnected cameras
-            if current_time - last_rediscovery >= rediscovery_interval:
-                await self._rediscover_cameras()
-                last_rediscovery = current_time
-            
-            await asyncio.sleep(0.1)
-
-    async def _rediscover_cameras(self):
-        """Periodically rediscover devices to detect hot-plugged cameras.
-        
-        This method:
-        1. Re-runs device discovery on the existing DeviceManager
-        2. Checks if our configured device_index is now available
-        3. Automatically reconnects if camera was previously unavailable
-        4. Updates connection status accordingly
-        
-        Notes:
-            - Safe to call while camera is already connected
-            - Won't disrupt active measurements
-            - Allows detection of newly plugged cameras
-        """
-        if self._device_manager is None:
-            # Try to initialize device manager if it doesn't exist yet
-            try:
-                self._device_manager = DeviceManager(
-                    start_icl=True,
-                    icl_ip=self._icl_ip,
-                    icl_port=self._icl_port,
-                    enable_binary_messages=True,
-                    enable_logging=False
-                )
-                await self._device_manager.start()
-                self.logger.info("Device manager initialized during rediscovery")
-            except Exception as e:
-                self.logger.debug(f"Could not initialize device manager: {e}")
-                return
-        
-        try:
-            # Rediscover without logging (to avoid spam)
-            await self._device_manager.discover_devices()
-            
-            ccds = self._device_manager.charge_coupled_devices
-            
-            # Check if we should reconnect
-            needs_reconnect = False
-            reconnect_reason = ""
-            
-            if not self._initialized:
-                # Never initialized - try to connect
-                needs_reconnect = len(ccds) > self._device_index
-                reconnect_reason = "initial connection"
-            elif self._ccd is None or not self._ccd.is_open:
-                # Was connected but lost connection - try to reconnect
-                needs_reconnect = len(ccds) > self._device_index
-                reconnect_reason = "reconnection after disconnection"
-            
-            # Attempt reconnection if needed
-            if needs_reconnect:
-                self._ccd = ccds[self._device_index]
-                await self._ccd.open()
-                self.logger.info(f"Successfully opened CCD device ({reconnect_reason}): {self._ccd.id}")
-                
-                # Restore exposure time from state
-                exposure_time = self._state.get("exposure_time", self._initial_exposure)
-                await self._ccd.set_exposure_time(exposure_time)
-                
-                self._initialized = True
-                self._state["camera_connected"] = True
-                self._state["connection_error_count"] = 0
-                self.logger.info(f"Camera reconfigured with exposure time {exposure_time} ms")
-            
-        except Exception as e:
-            self.logger.debug(f"Rediscovery check: {e}")
-            # Don't spam logs - this is expected when camera is unplugged
 
     async def _measure(self):
         """Perform a single spectroscopy measurement acquisition.
@@ -645,13 +511,29 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
         # Schedule the async operation in the running event loop
         asyncio.create_task(self._set_exposure_time_async(time_ms))
 
-    def get_exposure_time(self) -> int:
-        """Get the current exposure time.
+    async def get_exposure_time(self) -> int:
+        """Get the current exposure time directly from the camera hardware.
 
         Returns:
-            int: Current exposure time in milliseconds
+            int: Current exposure time in milliseconds as reported by the camera
+
+        Notes:
+            - Queries the CCD hardware directly (no caching)
+            - Updates the cached state value with the hardware value
+            - Ensures device is initialized before querying
         """
-        return self._state["exposure_time"]
+        # Ensure device is initialized
+        if not self._initialized:
+            await self._initialize_device()
+        
+        # Query the actual exposure time from the camera
+        exposure_time = await self._ccd.get_exposure_time()
+        
+        # Update cached state with the actual hardware value
+        self._state["exposure_time"] = exposure_time
+        self.logger.info(f"Read exposure time from camera: {exposure_time} ms")
+        
+        return exposure_time
 
     def is_camera_open(self) -> bool:
         """Check if the camera is currently open and operational.
