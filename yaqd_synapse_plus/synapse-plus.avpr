@@ -86,6 +86,16 @@
             "default": 100,
             "doc": "Initial exposure time in milliseconds",
             "type": "int"
+        },
+        "y_binning": {
+            "default": 1,
+            "doc": "Vertical binning factor (1=no binning, 2=2x2, 4=4x4, etc). Higher values = faster readout but lower resolution",
+            "type": "int"
+        },
+        "roi_height": {
+            "default": 0,
+            "doc": "ROI height in pixels (0 = use full chip height). Smaller ROI = faster readout",
+            "type": "int"
         }
     },
     "doc": "yaq daemon for Horiba Synapse Plus CCD camera control",

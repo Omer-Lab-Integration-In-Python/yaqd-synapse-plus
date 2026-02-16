@@ -249,10 +249,6 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
             if not self._initialized:
                 await self._initialize_device()
             
-            # Check if camera is actually responsive before attempting measurement
-            if not await self.verify_camera_responsive():
-                raise RuntimeError("Cannot measure: camera is not responding (may be powered off or disconnected)")
-            
             # STEP 1: Get CCD configuration to determine chip dimensions and capabilities
             ccd_config = await self._ccd.get_configuration()
             chip_x = int(ccd_config['chipWidth'])
@@ -511,16 +507,11 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
         # Schedule the async operation in the running event loop
         asyncio.create_task(self._set_exposure_time_async(time_ms))
 
-    async def get_exposure_time(self) -> int:
-        """Get the current exposure time directly from the camera hardware.
+    async def _get_exposure_time_async(self) -> int:
+        """Async implementation of reading exposure time from camera hardware.
 
         Returns:
             int: Current exposure time in milliseconds as reported by the camera
-
-        Notes:
-            - Queries the CCD hardware directly (no caching)
-            - Updates the cached state value with the hardware value
-            - Ensures device is initialized before querying
         """
         # Ensure device is initialized
         if not self._initialized:
@@ -529,11 +520,30 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
         # Query the actual exposure time from the camera
         exposure_time = await self._ccd.get_exposure_time()
         
+        # Ensure the value is an integer (SDK might return float)
+        exposure_time = int(exposure_time)
+        
         # Update cached state with the actual hardware value
         self._state["exposure_time"] = exposure_time
         self.logger.info(f"Read exposure time from camera: {exposure_time} ms")
         
         return exposure_time
+
+    def get_exposure_time(self) -> int:
+        """Get the current exposure time.
+
+        Returns:
+            int: Current exposure time in milliseconds (cached value)
+
+        Notes:
+            - Schedules a background task to read from hardware and update state
+            - Returns the current cached value immediately
+            - Next call will have the updated value from hardware
+        """
+        # Schedule async read from hardware to update state in background
+        asyncio.create_task(self._get_exposure_time_async())
+        # Return current cached value immediately
+        return self._state["exposure_time"]
 
     def is_camera_open(self) -> bool:
         """Check if the camera is currently open and operational.

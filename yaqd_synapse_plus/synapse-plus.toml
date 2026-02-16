@@ -53,6 +53,21 @@ type = ["null", "string"]
 default = "__null__"
 doc = "Last error message from a failed measurement, or null if no error"
 
+[state.camera_connected]
+type = ["null", "boolean"]
+default = "__null__"
+doc = "Current camera connection status. Null if not yet checked, true if responsive, false if disconnected/unresponsive."
+
+[state.last_connection_check]
+type = ["null", "double"]
+default = "__null__"
+doc = "Timestamp of last connection health check (event loop time)."
+
+[state.connection_error_count]
+type = "int"
+default = 0
+doc = "Number of consecutive failed connection attempts."
+
 [messages]
 
 [messages.set_exposure_time]
