@@ -2,6 +2,17 @@
     "version": "0.2.0",
     "configurations": [
         {
+            "name": "Python: Async Debug",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/debug_async.py",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}"
+            }
+        },
+        {
             "name": "Debug yaqd-synapse-plus",
             "type": "debugpy",
             "request": "launch",

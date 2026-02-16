@@ -287,6 +287,27 @@
                 "null",
                 "string"
             ]
+        },
+        "camera_connected": {
+            "default": null,
+            "doc": "Current camera connection status. Null if not yet checked, true if responsive, false if disconnected/unresponsive.",
+            "type": [
+                "null",
+                "boolean"
+            ]
+        },
+        "last_connection_check": {
+            "default": null,
+            "doc": "Timestamp of last connection health check (event loop time).",
+            "type": [
+                "null",
+                "double"
+            ]
+        },
+        "connection_error_count": {
+            "default": 0,
+            "doc": "Number of consecutive failed connection attempts.",
+            "type": "int"
         }
     },
     "traits": [
