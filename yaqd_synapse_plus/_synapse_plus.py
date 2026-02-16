@@ -13,31 +13,110 @@ from horiba_sdk.core.timer_resolution import TimerResolution
 
 
 class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
+    """yaq daemon for controlling Horiba Synapse Plus CCD cameras.
+
+    This daemon provides a standardized interface for spectroscopy measurements
+    using Horiba Synapse Plus CCD cameras through the Horiba SDK. It implements
+    the yaq protocol with sensor, measurement trigger, and daemon traits.
+
+    The daemon handles:
+    - Async device initialization and discovery
+    - Configurable exposure times, ROI, and binning
+    - Automatic speed/gain optimization for fast readout
+    - 2D image to 1D spectrum conversion (vertical binning)
+    - Error handling and camera responsiveness verification
+
+    Configuration Parameters:
+        icl_ip (str): IP address of the Horiba ICL server (default: "127.0.0.1")
+        icl_port (str): Port of the ICL server (default: "25010")
+        device_index (int): Index of the CCD if multiple connected (default: 0)
+        exposure_time (int): Initial exposure time in milliseconds (default: 100)
+        y_binning (int): Vertical binning factor - 1, 2, or 4 (default: 1)
+        roi_height (int): ROI height in pixels, 0 for full chip (default: 0)
+
+    State Variables:
+        exposure_time (int): Current exposure time in milliseconds
+        last_error (str|None): Last error message from failed measurement
+
+    Channels:
+        spectrum: 1D numpy array of spectral intensity values
+
+    Example:
+        >>> # Create daemon from config file
+        >>> daemon = SynapsePlus("synapse", config, "config.toml")
+        >>>
+        >>> # Set exposure time
+        >>> daemon.set_exposure_time(500)  # 500 ms
+        >>>
+        >>> # Trigger measurement
+        >>> await daemon.measure()
+        >>>
+        >>> # Get measured spectrum
+        >>> spectrum_data = daemon.get_measured()["spectrum"]
+
+    Notes:
+        - Device initialization is lazy (occurs on first measurement)
+        - 2D images are automatically summed along vertical axis to 1D spectrum
+        - Speed and gain are auto-optimized for fastest readout
+        - Camera responsiveness is verified before each measurement
+    """
     _kind = "synapse-plus"
 
     def __init__(self, name, config, config_filepath):
+        """Initialize the SynapsePlus daemon.
+
+        Args:
+            name (str): Unique name for this daemon instance
+            config (dict): Configuration dictionary containing:
+                - icl_ip (str): Horiba ICL server IP address
+                - icl_port (str): Horiba ICL server port
+                - device_index (int, optional): CCD device index if multiple connected
+                - exposure_time (int, optional): Initial exposure time in milliseconds
+                - y_binning (int, optional): Vertical binning factor (1, 2, or 4)
+                - roi_height (int, optional): ROI height in pixels (0 = full chip)
+            config_filepath (str): Path to the configuration file
+
+        Notes:
+            Device initialization is deferred until first measurement to allow
+            daemon startup even when camera is not connected.
+        """
         super().__init__(name, config, config_filepath)
-        
+
         # Store config for later async initialization
         self._icl_ip = self._config["icl_ip"]
         self._icl_port = self._config["icl_port"]
         self._device_index = self._config.get("device_index", 0)
         self._initial_exposure = self._config.get("exposure_time", 100)
-        
+
         # Initialize device references
         self._device_manager = None
         self._ccd = None
         self._initialized = False
-        
+
         # Define sensor channels
         self._channel_names = ["spectrum"]
         self._channel_shapes = {"spectrum": []}  # Will be updated when we get actual data
-        
+
         # Initialize error state
         self._state["last_error"] = None
         
     async def _initialize_device(self):
-        """Async initialization of the CCD device."""
+        """Async initialization of the CCD device.
+
+        This method performs the following steps:
+        1. Starts the Horiba DeviceManager with ICL server connection
+        2. Discovers all connected CCD devices
+        3. Opens the specified CCD device by index
+        4. Sets the initial exposure time from configuration
+
+        Raises:
+            RuntimeError: If no CCD devices are found or device_index is out of range
+
+        Notes:
+            - This method is idempotent (safe to call multiple times)
+            - Initialization is deferred until first measurement call
+            - Uses lazy initialization to allow daemon startup without connected camera
+        """
         if self._initialized:
             return
             
@@ -76,7 +155,14 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
         self._initialized = True
 
     async def close(self):
-        """Close the CCD device and clean up."""
+        """Close the CCD device and clean up resources.
+
+        Performs proper shutdown of:
+        - CCD camera connection
+        - Horiba DeviceManager
+
+        This method is automatically called during daemon shutdown.
+        """
         if self._ccd is not None and self._ccd.is_open:
             await self._ccd.close()
             self.logger.info("Closed CCD device")
@@ -85,15 +171,75 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
             self.logger.info("Stopped device manager")
 
     async def update_state(self):
-        """Continually monitor and update the current daemon state."""
+        """Continually monitor and update the current daemon state.
+
+        This background task runs continuously during daemon lifetime and:
+        - Triggers device initialization on first run
+        - Maintains daemon state at 10 Hz update rate
+
+        The method runs in an infinite loop and is managed by the yaq framework.
+        """
         # Initialize device on first run
         await self._initialize_device()
-        
+
         while True:
             await asyncio.sleep(0.1)
 
     async def _measure(self):
-        """Perform a single measurement acquisition."""
+        """Perform a single spectroscopy measurement acquisition.
+
+        This is the core measurement method that orchestrates the complete
+        acquisition pipeline:
+
+        1. **Initialization & Validation**
+           - Ensures device is initialized
+           - Verifies camera responsiveness
+
+        2. **Configuration Retrieval**
+           - Gets CCD chip dimensions and capabilities
+           - Logs available speed/gain options
+
+        3. **Performance Optimization**
+           - Sets maximum readout speed (trades noise for speed)
+           - Configures highest gain setting
+
+        4. **Acquisition Setup**
+           - Configures acquisition format (SPECTRA_IMAGE)
+           - Sets Region of Interest (ROI) with vertical binning
+           - Configures X-axis as pixel domain (no wavelength conversion)
+           - Sets exposure time and timer resolution
+
+        5. **Data Acquisition**
+           - Waits for camera ready state (10s timeout)
+           - Starts acquisition with shutter open
+           - Polls for acquisition data
+
+        6. **Data Processing**
+           - Extracts spectrum from nested SDK response structure
+           - Converts 2D images to 1D spectrum (vertical sum)
+           - Validates data (checks for NaN/Inf values)
+           - Converts to yaq ndarray format
+
+        Returns:
+            dict: Measured data with "spectrum" key containing ndarray format:
+                {
+                    "shape": [int],      # Length of spectrum
+                    "typestr": str,      # NumPy dtype string
+                    "data": bytes,       # Binary spectrum data
+                    "version": 1         # Format version
+                }
+
+        Raises:
+            RuntimeError: If camera is not responsive or not initialized
+            TimeoutError: If camera doesn't become ready within timeout
+            Exception: Any error during acquisition (stored in state["last_error"])
+
+        Notes:
+            - Automatically clears busy flag on completion or error
+            - Errors are logged and stored in state for client inspection
+            - ROI and binning can significantly reduce acquisition time
+            - 2D images are summed along vertical axis to produce 1D spectrum
+        """
         try:
             # Clear any previous error
             self._state["last_error"] = None
@@ -106,11 +252,11 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
             if not await self.verify_camera_responsive():
                 raise RuntimeError("Cannot measure: camera is not responding (may be powered off or disconnected)")
             
-            # Get CCD configuration
+            # STEP 1: Get CCD configuration to determine chip dimensions and capabilities
             ccd_config = await self._ccd.get_configuration()
             chip_x = int(ccd_config['chipWidth'])
             chip_y = int(ccd_config['chipHeight'])
-            
+
             # Log available speeds and gains for optimization
             self.logger.info(f"CCD config keys: {list(ccd_config.keys())}")
             if 'speeds' in ccd_config:
@@ -118,8 +264,8 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
             if 'gains' in ccd_config:
                 self.logger.info(f"Available gains: {ccd_config['gains']}")
             
-            # Set fastest readout speed to minimize readout time
-            # Higher speed token typically means faster readout (but may have more noise)
+            # STEP 2: Optimize readout speed for fastest acquisition
+            # Higher speed token = faster readout but potentially more noise
             try:
                 await self._ccd.set_speed(2)
                 current_speed = await self._ccd.get_speed_token()
@@ -148,11 +294,12 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
             except Exception as e:
                 self.logger.warning(f"Could not set gain: {e}")
             
-            # Core config functions
+            # STEP 3: Configure acquisition parameters
+            # Set format to SPECTRA_IMAGE to get spectroscopy data
             await self._ccd.set_acquisition_format(1, AcquisitionFormat.SPECTRA_IMAGE)
-            
+
             # Set region of interest with configurable binning
-            # Higher y_binning reduces readout time significantly
+            # Higher y_binning reduces readout time significantly by combining rows
             y_binning = self._config.get("y_binning", 1)
             roi_height = self._config.get("roi_height", 0)
             #y_binning = 256
@@ -168,17 +315,18 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
             if roi_height > 0 and roi_height < chip_y:
                 self.logger.info(f"Using reduced ROI height ({roi_height} vs {chip_y}) for faster readout")
             
-            # Will acquire in pixel domain
+            # Configure X-axis as pixel domain (no wavelength conversion)
             await self._ccd.set_x_axis_conversion_type(XAxisConversionType.NONE)
-            
+
+            # Single acquisition per trigger
             await self._ccd.set_acquisition_count(1)
-            
-            # Set timer resolution and exposure time
+
+            # Set timer resolution and exposure time from state
             exposure_time = self._state["exposure_time"]  # in ms
             await self._ccd.set_timer_resolution(TimerResolution.MILLISECONDS)
             await self._ccd.set_exposure_time(exposure_time)
             
-            # Wait for CCD to be ready
+            # STEP 4: Wait for camera to be ready for acquisition
             max_wait = 10  # seconds
             wait_count = 0
             while not await self._ccd.get_acquisition_ready():
@@ -186,9 +334,12 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
                 wait_count += 1
                 if wait_count > max_wait * 10:
                     raise TimeoutError("CCD did not become ready for acquisition")
-            
+
+            # STEP 5: Start acquisition with shutter open
             self.logger.info('Starting acquisition...')
             await self._ccd.acquisition_start(open_shutter=True)
+
+            # Poll for acquisition data (blocks until exposure + readout complete)
             raw_data = []
             while True:
                 try:
@@ -196,38 +347,39 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
                     raw_data = await self._ccd.get_acquisition_data()
                     break
                 except Exception as e:
+                    # Data not ready yet, continue polling
                     pass
-                    #self.logger.error(f"Error: {e}")
-                    #self.logger.info("Data not ready yet...")
-            
-            #self.logger.info(f'Acquired data: {raw_data}')
-            
-            # Extract the spectrum data from the returned dictionary
+
+            # STEP 6: Extract spectrum data from nested SDK response structure
+            # The Horiba SDK returns data in a complex nested dictionary format
             spectrum = []
             x_data = []
             
             if isinstance(raw_data, dict) and "acquisition" in raw_data:
                 try:
-                    # Handle the Horiba SDK structure for image data
-                    # Note: xData[0] might be a single element, not the full array
+                    # PRIMARY PARSING PATH: Standard Horiba SDK structure
+                    # Structure: {'acquisition': [{'roi': [{'xData': [...], 'yData': [...]}]}]}
+                    # xData contains pixel indices, yData contains intensity values
                     x_data_full = raw_data['acquisition'][0]['roi'][0]['xData']
                     y_data = raw_data['acquisition'][0]['roi'][0]['yData']
                     
-                    # xData[0] is typically the x-axis values for the first ROI
+                    # Extract x-axis data (pixel indices)
+                    # xData[0] contains the x-axis values for the first ROI
                     if isinstance(x_data_full, list) and len(x_data_full) > 0:
                         x_data = x_data_full[0]
                     else:
                         x_data = x_data_full
-                    
-                    # Convert y_data to 1D spectrum if it's 2D
+
+                    # Convert yData to 1D spectrum (handle both 1D and 2D formats)
                     if isinstance(y_data, list) and len(y_data) > 0:
                         if isinstance(y_data[0], list):
-                            # 2D data - sum along vertical axis to get 1D spectrum
+                            # 2D image data - sum along vertical axis (rows) to get 1D spectrum
+                            # This effectively bins all vertical pixels into a single spectrum
                             y_array = np.array(y_data)
                             spectrum = np.sum(y_array, axis=0).tolist()
                             self.logger.info(f"Converted 2D image to 1D spectrum, shape: {y_array.shape} -> {len(spectrum)}")
                         else:
-                            # Already 1D
+                            # Already 1D spectrum (pre-binned by camera or single row)
                             spectrum = y_data
                             self.logger.info(f"1D spectrum, length: {len(spectrum)}")
                     else:
@@ -241,10 +393,10 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
                     
                 except (KeyError, IndexError, TypeError, ValueError) as e:
                     self.logger.error(f"Error extracting data from acquisition structure: {e}")
-                    # Fallback to simple extraction
+                    # Primary path failed, will try fallback methods
                     spectrum = []
-            
-            # Fallback for other data structures
+
+            # FALLBACK PATH 1: Alternative dictionary structure with "data" key
             if not spectrum and isinstance(raw_data, dict):
                 if "data" in raw_data:
                     data_array = raw_data["data"]
@@ -256,23 +408,27 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
                         spectrum = data_array.tolist()
                     else:
                         spectrum = list(data_array) if hasattr(data_array, '__iter__') else []
+
+            # FALLBACK PATH 2: Direct numpy array response
             elif not spectrum and isinstance(raw_data, np.ndarray):
                 if raw_data.ndim == 2:
-                    spectrum = np.sum(raw_data, axis=0).tolist()
+                    spectrum = np.sum(raw_data, axis=0).tolist()  # Sum 2D -> 1D
                 else:
-                    spectrum = raw_data.tolist()
+                    spectrum = raw_data.tolist()  # Already 1D
+
+            # FALLBACK PATH 3: Direct list response
             elif not spectrum and isinstance(raw_data, list):
                 spectrum = raw_data
-            
-            # Update measured values
-            # Ensure spectrum is a plain Python list with native types
+
+            # STEP 7: Validate and sanitize spectrum data
+            # Ensure spectrum contains only valid, serializable Python types
             if spectrum:
-                # Convert numpy types to native Python types and check for invalid values
+                # Convert numpy types to native Python types and validate values
                 converted_spectrum = []
                 for x in spectrum:
                     if isinstance(x, (np.integer, np.floating)):
                         val = float(x)
-                        # Check for NaN or inf which can cause serialization issues
+                        # Check for NaN or inf which cause JSON serialization failures
                         if np.isnan(val) or np.isinf(val):
                             self.logger.warning(f"Found invalid value in spectrum: {val}, replacing with 0")
                             val = 0.0
@@ -281,21 +437,21 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
                         converted_spectrum.append(x)
                 spectrum = converted_spectrum
                 self.logger.info(f"Spectrum data type check - first element type: {type(spectrum[0])}, value: {spectrum[0]}")
-            
+
             self._measured["spectrum"] = spectrum
-            
-            # Update channel shape to match the actual data
+
+            # STEP 8: Convert to yaq ndarray format for efficient binary transport
             if spectrum and isinstance(spectrum, list):
                 self._channel_shapes["spectrum"] = [len(spectrum)]
                 self.logger.info(f"Updated channel shape: {self._channel_shapes['spectrum']}, spectrum length: {len(spectrum)}")
-                
-                # Convert to ndarray format for yaq
+
+                # Create ndarray in yaq binary format (more efficient than JSON for large arrays)
                 spectrum_array = np.array(spectrum, dtype=np.float64)
                 self._measured["spectrum"] = {
-                    "shape": list(spectrum_array.shape),
-                    "typestr": spectrum_array.dtype.str,
-                    "data": spectrum_array.tobytes(),
-                    "version": 1
+                    "shape": list(spectrum_array.shape),      # [n] for 1D array
+                    "typestr": spectrum_array.dtype.str,      # NumPy dtype string (e.g., '<f8')
+                    "data": spectrum_array.tobytes(),         # Binary representation
+                    "version": 1                              # Format version
                 }
                 self.logger.info(f"Converted spectrum to ndarray format: shape={spectrum_array.shape}, dtype={spectrum_array.dtype}")
             else:
@@ -324,7 +480,14 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
             raise
 
     async def _set_exposure_time_async(self, time_ms: int):
-        """Async implementation of setting exposure time."""
+        """Async implementation of setting exposure time.
+
+        Args:
+            time_ms (int): Exposure time in milliseconds
+
+        Notes:
+            This method ensures device initialization before setting exposure time.
+        """
         # Ensure device is initialized
         if not self._initialized:
             await self._initialize_device()
@@ -334,23 +497,49 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
         self.logger.info(f"Set exposure time to {time_ms} ms")
 
     def set_exposure_time(self, time_ms: int):
-        """Set the exposure time for acquisitions."""
+        """Set the exposure time for subsequent acquisitions.
+
+        Args:
+            time_ms (int): Exposure time in milliseconds (must be > 0)
+
+        Notes:
+            - This is a synchronous wrapper that schedules async execution
+            - The new exposure time takes effect on the next measurement
+            - Value is stored in daemon state and persists across measurements
+        """
         # Schedule the async operation in the running event loop
         asyncio.create_task(self._set_exposure_time_async(time_ms))
 
     def get_exposure_time(self) -> int:
-        """Get the current exposure time."""
+        """Get the current exposure time.
+
+        Returns:
+            int: Current exposure time in milliseconds
+        """
         return self._state["exposure_time"]
 
     def is_camera_open(self) -> bool:
-        """Check if the camera is currently open and operational."""
+        """Check if the camera is currently open and operational.
+
+        Returns:
+            bool: True if camera is initialized and open, False otherwise
+        """
         return self._ccd is not None and self._ccd.is_open
     
     async def verify_camera_responsive(self) -> bool:
-        """Verify that the camera is actually responsive by attempting communication."""
+        """Verify that the camera is responsive by attempting communication.
+
+        Returns:
+            bool: True if camera responds within timeout, False otherwise
+
+        Notes:
+            - Uses 2-second timeout for configuration request
+            - Called before each measurement to prevent hangs on disconnected cameras
+            - Logs warning if camera doesn't respond
+        """
         if self._ccd is None or not self._ccd.is_open:
             return False
-        
+
         try:
             # Try to get camera configuration to verify it's actually responsive
             await asyncio.wait_for(self._ccd.get_configuration(), timeout=2.0)
@@ -358,19 +547,39 @@ class SynapsePlus(HasMeasureTrigger, IsSensor, IsDaemon):
         except (asyncio.TimeoutError, Exception) as e:
             self.logger.warning(f"Camera not responsive: {e}")
             return False
-    
+
     def get_last_error(self) -> str:
-        """Get the last error message from a failed measurement, or None if no error."""
+        """Get the last error message from a failed measurement.
+
+        Returns:
+            str | None: Error message string, or None if no error occurred
+
+        Notes:
+            Error is automatically cleared at the start of each new measurement.
+        """
         return self._state.get("last_error")
-    
+
     def clear_last_error(self):
-        """Clear the last error message."""
+        """Clear the last error message from state.
+
+        Use this to manually reset the error state without triggering a new measurement.
+        """
         self._state["last_error"] = None
-    
+
     def get_detected_cameras(self) -> List[Dict[str, Any]]:
         """Get information about all detected CCD cameras.
-        Note: This returns cameras detected at initialization. 
-        To detect newly connected cameras, restart the daemon."""
+
+        Returns:
+            List[Dict[str, Any]]: List of camera info dictionaries with keys:
+                - index (int): Device index
+                - is_open (bool): Whether the camera is currently open
+                - count (int): Total number of detected cameras
+
+        Notes:
+            - Returns cameras discovered during daemon initialization
+            - To detect newly connected cameras, restart the daemon
+            - Does not re-scan to avoid interfering with event loop
+        """
         if self._device_manager is None:
             return []
         
